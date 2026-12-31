@@ -579,9 +579,6 @@
 <p><strong>Confidence and limits:</strong> Findings are measured on one <code>61</code>-day window with 5-fold <code>GroupKFold</code> cross-client variance measured, so confidence is directional and decision-support only. I cannot claim causal proof that refreshing a flagged page will raise clicks or rankings. Zero-impression and unindexed pages (<code>imp_60d == 0</code>) are outside the scope of this analysis.</p>
 <h2>8. Reproducibility</h2>
 <ul>
-<li><strong>Notebooks (in order):</strong></li>
-<li><code>work/notebooks/w03_feature_leakage_check.ipynb</code></li>
-<li><code>work/notebooks/w04_baseline_score.ipynb</code></li>
 <li><code>work/notebooks/capstone.ipynb</code> (exports <code>work/outputs/capstone_action_playbook.csv</code> and <code>work/outputs/artifacts/</code>)</li>
 <li><strong>Random seed:</strong> <code>SEED = 42</code> for <code>GroupShuffleSplit</code>, <code>KMeans</code>, silhouette sampling, and plot sampling (<code>GroupKFold</code> is deterministic given row order and groups).</li>
 <li><strong>Commands to re-run from a fresh clone:</strong></li>
