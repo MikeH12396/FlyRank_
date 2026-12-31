@@ -1,0 +1,597 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Capstone Report - Clustering</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.6;
+      color: #243b53;
+      max-width: 900px;
+      margin: 2rem auto;
+      padding: 0 1.25rem;
+      background: #ffffff;
+    }
+    h1, h2, h3 { color: #344955; line-height: 1.3; margin-top: 1.8rem; }
+    h1 { border-bottom: 1px solid #d9e2ec; padding-bottom: 0.4rem; }
+    h2 { border-bottom: 1px solid #eef2f6; padding-bottom: 0.25rem; }
+    code { background: #f0f4f8; padding: 0.12rem 0.3rem; border-radius: 3px; font-size: 0.9em; }
+    pre { background: #f0f4f8; padding: 0.9rem; border-radius: 4px; overflow-x: auto; }
+    pre code { background: none; padding: 0; }
+    table { border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: 0.92rem; display: block; overflow-x: auto; }
+    th, td { border: 1px solid #d9e2ec; padding: 0.45rem 0.65rem; text-align: left; }
+    th { background: #f0f4f8; color: #344955; }
+    img { max-width: 100%; height: auto; margin: 1rem 0; border: 1px solid #eef2f6; }
+    a { color: #4a6572; }
+  </style>
+</head>
+<body>
+<h1>Capstone Report - Clustering</h1>
+<ul>
+<li><strong>Author:</strong> Mike Hyland</li>
+<li><strong>Lane:</strong> Clustering</li>
+<li><strong>Repo:</strong> https://github.com/MikeH12396/FlyRank_</li>
+<li><strong>Date:</strong> 2026-12-31</li>
+</ul>
+<h2>0. Abstract</h2>
+<p>I tested whether pre-window page age and keyword demand can group web pages into useful content-refresh tiers on unseen sites, compared with a simple point-based rule. I used 179,399 pages across 44 anonymized FlyRank clients from <code>2026-04-01</code> to <code>2026-05-31</code> (61 days inclusive, <code>imp_60d &gt; 0</code>). I built a transparent additive baseline (<code>w04</code>) first, then fit a <code>StandardScaler</code> and 5-cluster K-Means model on training clients only (<code>client_hash_id</code> grouped splits, seed <code>42</code>), keeping window outcome metrics strictly read-only. On the single held-out client split (<code>GroupShuffleSplit</code>, 14,238 evaluation rows across 11 unseen clients, base rate <code>24.01%</code>, cluster stability ARI <code>0.7647</code>), no tested method beat random guessing at <code>Precision@Top10%</code>: the <code>w04</code> rule scored <code>21.86%</code> (<code>0.91x</code>, ROC-AUC <code>0.5072</code>), K-Means train-risk lookup scored <code>20.73%</code> (<code>0.86x</code>, ROC-AUC <code>0.4592</code>), and K-Means tiering scored <code>16.65%</code> (<code>0.69x</code>, ROC-AUC <code>0.4508</code>) because both <code>C0</code> (<code>27.6%</code>) and <code>C4</code> (<code>29.6%</code>) exceeded the base rate while <code>89.2%</code> of test rows landed in younger clusters. Refitting across 5-fold client-grouped cross-validation (<code>GroupKFold</code>, 43 evaluated clients, mean base rate <code>26.62% ± 10.11%</code>) turned the headline positive with wide variance: <code>w04</code> reached <code>38.70% ± 11.54%</code> (<code>1.49x ± 0.30x</code>, ROC-AUC <code>0.5893 ± 0.0682</code>), K-Means tiering matched it at the top of the queue with <code>39.30% ± 12.38%</code> (<code>1.50x ± 0.27x</code>, ROC-AUC <code>0.5758 ± 0.0530</code>), and the train-risk lookup scored <code>37.89% ± 12.46%</code> (<code>1.45x ± 0.28x</code>, ROC-AUC <code>0.5662 ± 0.0423</code>). Capping the global top-20 shortlist at 2 pages per client raised site coverage from 3 clients to 11 (<code>3.7x</code>), giving FlyRank editors a fairer, directional triage queue rather than an automated edit trigger.</p>
+<h2>1. Problem framing</h2>
+<p>Editorial teams have limited hours to review large content libraries. They need a shortlist of which pages to check first for a refresh.</p>
+<ul>
+<li><strong>Unit of analysis:</strong> One content page per client over the window (<code>client_hash_id</code>, <code>content_hash_id</code>).</li>
+<li><strong>Output:</strong> Five ordered cluster tiers (<code>C0</code> to <code>C4</code>), a <code>w04</code> baseline score (<code>0-100</code>) with reason codes, out-of-fold cluster risk (<code>cluster_oof_risk</code>), and a client-capped editorial playbook (<code>work/outputs/capstone_action_playbook.csv</code>).</li>
+<li><strong>Human action:</strong> An editor checks top-ranked pages in the CMS, verifies whether each page is outdated or overlapping another page, and decides whether to refresh, consolidate, or leave it alone.</li>
+<li><strong>Cost of a wrong call:</strong> False positives waste editing time on healthy pages or put page-1 rankings at risk. False negatives leave high-demand, underperforming pages buried further down the results.</li>
+<li><strong>Why I used data and ML here:</strong> In <code>w04_baseline_score.ipynb</code>, my hand-written rule concentrated the top 10 on one client (<code>client_fef1a8f436438636</code>, reported there as 9 of 10 spots, 3 clicks across 21,583 impressions, positions <code>30.4</code> to <code>61.9</code>). In this notebook's top-20 check, uncapped <code>w04</code> put <code>16</code> of <code>20</code> spots (<code>80%</code>) on one client across just <code>3</code> unique clients. I used clustering to test whether natural age-and-demand segments appear across the library and hold up on unseen sites.</li>
+</ul>
+<h2>2. Data safety</h2>
+<ul>
+<li><strong>Data source and tables:</strong> Pulled via DuckDB from <code>hf://datasets/FlyRank/internship-warehouse</code> and saved to <code>sample_date_range.csv</code>. The extraction query aggregates <code>fact_content_daily_performance</code> (<code>fact_daily</code>) by <code>(client_hash_id, content_hash_id)</code> and inner-joins <code>dim_content</code> on <code>(content_hash_id, client_hash_id)</code>, ordered deterministically by <code>client_hash_id ASC, content_hash_id ASC</code>. (<code>dim_clients</code> and <code>fact_content_query_90d</code> are registered in <code>TABLES</code>, though neither is used in the extraction query.) An assertion verifies zero duplicate <code>(client_hash_id, content_hash_id)</code> pairs after the join.</li>
+<li><strong>Size and window:</strong> <code>179,399</code> rows across <code>44</code> clients covering <code>window_start = 2026-04-01</code> to <code>window_end = 2026-05-31</code> (<code>61</code> days inclusive; SQL column names retain the <code>60d</code> suffix).</li>
+<li><strong>Extraction filters and aggregations:</strong></li>
+<li><code>HAVING imp_60d &gt; 0</code> excludes zero-impression pages (<code>0</code> rows in <code>sample_date_range.csv</code> have <code>imp_60d &lt;= 0</code>).</li>
+<li><code>WHERE d.content_created_date &lt; DATE '2026-04-01' - INTERVAL 1 MONTH</code> excludes pages created on or after <code>2026-03-01</code> and pairs with the <code>INNER JOIN</code> on <code>dim_content</code> to retain only rows with matched creation dates.</li>
+<li><code>avg_pos_60d</code> is computed as an impression-weighted average of positive daily positions: <code>SUM(CASE WHEN f.gsc_avg_position &gt; 0 THEN f.gsc_avg_position * f.gsc_impressions END) / NULLIF(SUM(CASE WHEN f.gsc_avg_position &gt; 0 THEN f.gsc_impressions END), 0)</code>.</li>
+<li><strong>What I deliberately excluded from modeling:</strong></li>
+<li><strong>Outcome columns:</strong> I blocked <code>imp_60d</code>, <code>clicks_60d</code>, <code>avg_pos_60d</code>, and <code>window_end</code> from <code>CLUSTER_FEATURES</code> with an assertion. I used them only for read-only evaluation after assigning clusters.</li>
+<li><strong>Label-derived fields:</strong> <code>trend_direction</code> and <code>trend_pct</code> are not pulled in the <code>capstone.ipynb</code> SQL query and do not appear in <code>CLUSTER_FEATURES</code>. (Check <code>w03_feature_leakage_check.ipynb</code> separately to confirm the full column exclusion log from week 3.)</li>
+<li><strong>Baseline outputs:</strong> I kept <code>baseline_score</code>, <code>reason_code</code>, and <code>action_label</code> out of <code>CLUSTER_FEATURES</code>.</li>
+<li><strong>Pseudonymous IDs:</strong> I never passed <code>client_hash_id</code> or <code>content_hash_id</code> as features. I used <code>client_hash_id</code> only for grouped splits, client concentration checks, and within-client ranking, and <code>content_hash_id</code> only for deterministic tie-breaking.</li>
+<li><strong>Missing values and dropped rows:</strong></li>
+<li><code>search_volume</code> (<code>26,524</code> rows, <code>14.8%</code>) and <code>competition</code> (<code>26,524</code> rows, <code>14.8%</code>) are missing on the exact same rows and filled to <code>0.0</code> via <code>.fillna(0.0)</code> when computing <code>uncontested_demand = (search_volume * (1.0 - competition)).clip(lower=0).fillna(0.0)</code>. As a result, <code>0</code> rows are dropped before clustering (all <code>179,399</code> rows appear across <code>C0</code> to <code>C4</code>).</li>
+<li><code>avg_pos_60d</code> is missing in <code>17,722</code> rows (<code>9.9%</code>). I excluded those rows only when computing the read-only <code>needs_refresh</code> evaluation label, leaving <code>161,677</code> evaluation rows (<code>147,439</code> train and <code>14,238</code> test in the single split; <code>43</code> of <code>44</code> evaluated clients overall because <code>client_4a18d1793d92fb84</code> has zero valid <code>avg_pos_60d</code> rows). Missingness was higher in training clients (<code>17,260</code> rows, <code>10.5%</code>) than in test clients (<code>462</code> rows, <code>3.1%</code>).</li>
+<li><strong>Leakage checks I ran:</strong></li>
+<li>Assertion confirmed none of <code>imp_60d</code>, <code>clicks_60d</code>, <code>avg_pos_60d</code>, <code>window_end</code>, <code>needs_refresh</code>, <code>baseline_score</code>, <code>reason_code</code>, or <code>action_label</code> appear in <code>CLUSTER_FEATURES</code> (<code>PASS</code>).</li>
+<li>Date checks returned <code>0</code> rows with <code>content_created_date &gt; window_start</code> and <code>0</code> rows with negative <code>content_age_days</code>.</li>
+<li><code>StandardScaler</code>, K-Means centroids, and <code>cluster_train_risk</code> were fit on training clients only inside both the single split and each <code>GroupKFold</code> fold. <code>cluster_oof_risk</code> in the playbook is strictly out-of-fold.</li>
+<li>Assertions confirmed zero client overlap in every train/test split and fold, and confirmed <code>work/outputs/capstone_action_playbook.csv</code> contains no row-level outcome columns (<code>imp_60d</code>, <code>clicks_60d</code>, <code>avg_pos_60d</code>, <code>needs_refresh</code>).</li>
+<li><strong>Client privacy confirmation:</strong> Every client and content ID in <code>work/</code> is hashed (<code>client_hash_id</code>, <code>content_hash_id</code>). No client names, site URLs, addresses, or raw search queries appear in the notebook outputs, exported CSVs, or this report.</li>
+</ul>
+<h2>3. Baseline</h2>
+<p>First, I recreated the <code>w04</code> baseline (<code>work/notebooks/w04_baseline_score.ipynb</code>). It is an additive <code>0-100</code> point rule with no fitted ML weights and no outcome columns:</p>
+<ul>
+<li><strong>Age points (<code>content_age_days</code>):</strong> <code>&gt;= 365</code> = <code>50</code> pts; <code>181-364</code> = <code>35</code> pts; <code>91-180</code> = <code>15</code> pts; <code>0-90</code> = <code>0</code> pts.</li>
+<li><strong>Uncontested demand points (<code>search_volume * (1 - competition)</code>):</strong> <code>&gt; 200</code> = <code>50</code> pts; <code>&gt; 100</code> = <code>35</code> pts; <code>&gt; 50</code> = <code>20</code> pts; <code>&lt;= 50</code> = <code>0</code> pts.</li>
+<li><strong>Tie-breaker:</strong> Higher <code>uncontested_demand</code>, older <code>content_age_days</code>, then ascending <code>content_hash_id</code> for deterministic ordering.</li>
+<li><strong>Action mapping:</strong> <code>STALE_HIGH_DEMAND</code> (<code>age &gt;= 181</code>, <code>demand &gt; 50</code>) -&gt; <code>REFRESH_CONTENT</code>; <code>FRESH_HIGH_DEMAND</code> (<code>age &lt; 181</code>, <code>demand &gt; 50</code>) -&gt; <code>OPTIMIZE_AND_PROMOTE</code>; <code>STALE_LOW_DEMAND</code> (<code>age &gt;= 181</code>, <code>demand &lt;= 50</code>) -&gt; <code>REVIEW_OR_PRUNE</code>; otherwise <code>LOW_PRIORITY</code> -&gt; <code>MONITOR</code>.</li>
+<li><strong>Boundary alignment:</strong> The exploratory <code>hg_bucket</code> bins use right-inclusive <code>pd.cut</code> intervals <code>(-inf, 0]</code>, <code>(0, 50]</code>, <code>(50, 100]</code>, <code>(100, 200]</code>, and <code>(200, inf]</code>, matching the strict <code>&gt; 50</code>, <code>&gt; 100</code>, and <code>&gt; 200</code> cutoffs in <code>w04</code> <code>np.select</code>.</li>
+</ul>
+<p><strong>Why this is a fair comparison:</strong> It uses the same two pre-window signals as the clustering model and gives editors one auditable rule.</p>
+<p><strong>Same-split numbers (single held-out test split, <code>14,238</code> eval rows, <code>needs_refresh</code> base rate = <code>24.01%</code>):</strong>
+- ROC-AUC: <code>0.5072</code>
+- PR-AUC: <code>0.2404</code>
+- Precision@Top10% (<code>k = 1,423</code>): <code>21.86%</code> (<code>0.2186</code>), Lift vs base: <code>0.91x</code></p>
+<p><strong>5-fold <code>GroupKFold</code> mean ± sample std (<code>43</code> evaluated clients, mean base rate = <code>26.62% ± 10.11%</code>):</strong>
+- ROC-AUC: <code>0.5893 ± 0.0682</code>
+- PR-AUC: <code>0.3270 ± 0.1167</code>
+- Precision@Top10%: <code>38.70% ± 11.54%</code> (<code>0.3870 ± 0.1154</code>), Lift vs base: <code>1.4923x ± 0.2995</code></p>
+<h2>4. Model / analysis</h2>
+<ul>
+<li><strong>Method:</strong> K-Means clustering (<code>N_CLUSTERS = 5</code>, <code>n_init = 10</code>, <code>random_state = 42</code>) with <code>StandardScaler</code> fit on training clients only. K-Means fits this lane because it creates clear, named tiers (<code>C0</code> to <code>C4</code>) and assigns unseen client pages to the nearest training centroid without refitting.</li>
+<li><strong>Cluster count selection (<code>table_k_selection.csv</code>):</strong> I ran a silhouette scan on a <code>10,000</code>-row training sample across <code>k = 3</code> to <code>7</code>:</li>
+<li><code>k = 3</code>: silhouette <code>0.4475</code>, inertia <code>124,412.0</code></li>
+<li><code>k = 4</code>: silhouette <code>0.4655</code>, inertia <code>91,700.9</code></li>
+<li><code>k = 5</code>: silhouette <code>0.5053</code>, inertia <code>67,767.2</code></li>
+<li><code>k = 6</code>: silhouette <code>0.5572</code>, inertia <code>46,652.8</code></li>
+<li><code>k = 7</code>: silhouette <code>0.5693</code>, inertia <code>37,741.3</code></li>
+</ul>
+<p>Although <code>k = 6</code> (<code>+0.0519</code>) and <code>k = 7</code> (<code>+0.0640</code>) achieved higher silhouette scores, I kept <code>k = 5</code> to clear <code>0.50</code> while preserving five readable editorial tiers, not because it maximized silhouette.
+- <strong>Cluster ordering:</strong> Raw K-Means IDs are arbitrary, so I relabeled clusters <code>C0</code> to <code>C4</code> from lowest to highest mean <code>w04</code> <code>baseline_score</code> on training clients only. I also computed a training-only <code>cluster_train_risk</code> lookup inside each split (mean <code>needs_refresh</code> rate per cluster on <code>train_eval</code>, e.g., <code>0.407</code> for <code>C4</code> in the single split) and exported strictly out-of-fold <code>cluster_oof_risk</code> from the 5-fold <code>GroupKFold</code> into the playbook.
+- <strong>Exact feature list (<code>CLUSTER_FEATURES</code>):</strong>
+  - <code>content_age_days</code>: <code>(window_start - content_created_date).dt.days</code>
+  - <code>demand_log1p</code>: <code>np.log1p(uncontested_demand.clip(lower=0))</code> so extreme search-volume values do not swamp smaller differences
+- <strong>What I left out on purpose:</strong> Outcome columns (<code>imp_60d</code>, <code>clicks_60d</code>, <code>avg_pos_60d</code>), <code>window_end</code>, <code>client_hash_id</code>, <code>content_hash_id</code>, raw <code>search_volume</code> and <code>competition</code> (already combined in <code>uncontested_demand</code>), and <code>w04</code> outputs.
+- <strong>Proxy / evaluation label (one sentence):</strong> <code>needs_refresh</code> equals <code>1</code> when a page earned zero clicks (<code>clicks_60d == 0</code>) and ranked past page 2 (<code>avg_pos_60d &gt; 20</code>) during the window, and <code>0</code> otherwise.</p>
+<h2>5. Evaluation</h2>
+<h3>Single held-out split (<code>GroupShuffleSplit</code>)</h3>
+<ul>
+<li><strong>Validation split:</strong> <code>GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=42)</code> on <code>client_hash_id</code>. No client appears in both sets:</li>
+<li><strong>Train:</strong> <code>33</code> clients, <code>164,699</code> total rows (<code>91.8%</code> of all rows), <code>147,439</code> eval rows (<code>needs_refresh</code> base rate = <code>27.0%</code>).</li>
+<li><strong>Test:</strong> <code>11</code> clients, <code>14,700</code> total rows (<code>8.2%</code> of all rows), <code>14,238</code> eval rows (<code>7.9%</code> of all <code>179,399</code> rows; <code>8.8%</code> of <code>161,677</code> eval rows; base rate = <code>24.01%</code>).</li>
+</ul>
+<p>Even though <code>25%</code> of clients landed in test, those <code>11</code> clients skewed heavily young and small: <code>89.2%</code> of <code>test_eval</code> landed in <code>C0</code> and <code>C1</code> (vs <code>39.5%</code> in the full dataset), leaving only <code>98</code> rows (<code>0.7%</code>) in <code>C4</code>, and test rows in <code>C3</code> and <code>C4</code> both had a median age of <code>488</code> days (vs <code>279</code> and <code>348</code> days overall).
+- <strong>Cluster geometry and stability:</strong>
+  - Train silhouette (sample <code>&lt;= 10,000</code>): <code>0.5053</code>
+  - Test-assigned silhouette (sample <code>&lt;= 10,000</code>): <code>0.6042</code>
+  - Adjusted Rand Index (train-assigned labels vs fresh K-Means fit on test clients): <code>0.7647</code>
+- <strong>Model vs baseline on the same held-out test split</strong> (<code>table_results.csv</code>; <code>14,238</code> eval rows, <code>needs_refresh</code> base rate = <code>24.01%</code>, Top 10% <code>k = 1,423</code>):</p>
+<table>
+<thead>
+<tr>
+<th>Method</th>
+<th style="text-align: right;">ROC-AUC</th>
+<th style="text-align: right;">PR-AUC</th>
+<th style="text-align: right;">Precision@Top10%</th>
+<th style="text-align: right;">Lift vs base</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Random (base rate)</td>
+<td style="text-align: right;">0.5000</td>
+<td style="text-align: right;">0.2401</td>
+<td style="text-align: right;">0.2401 (24.01%)</td>
+<td style="text-align: right;">1.00x</td>
+</tr>
+<tr>
+<td>w04 Baseline rule</td>
+<td style="text-align: right;">0.5072</td>
+<td style="text-align: right;">0.2404</td>
+<td style="text-align: right;">0.2186 (21.86%)</td>
+<td style="text-align: right;">0.91x</td>
+</tr>
+<tr>
+<td>K-Means tier (C0-C4)</td>
+<td style="text-align: right;">0.4508</td>
+<td style="text-align: right;">0.2246</td>
+<td style="text-align: right;">0.1665 (16.65%)</td>
+<td style="text-align: right;">0.69x</td>
+</tr>
+<tr>
+<td>K-Means train-risk lookup</td>
+<td style="text-align: right;">0.4592</td>
+<td style="text-align: right;">0.2281</td>
+<td style="text-align: right;">0.2073 (20.73%)</td>
+<td style="text-align: right;">0.86x</td>
+</tr>
+</tbody>
+</table>
+<p><em>(Note: <code>ROC-AUC</code> and <code>PR-AUC</code> are calculated on the raw tied score columns, while <code>Precision@Top10%</code> breaks ties using <code>uncontested_demand</code> descending, <code>content_age_days</code> descending, and <code>content_hash_id</code> ascending.)</em></p>
+<h3>5-fold client-grouped cross-validation (<code>GroupKFold</code>)</h3>
+<p>Because a single split on <code>44</code> clients can be skewed by which sites land in test, I refit <code>StandardScaler</code>, K-Means, and the cluster risk lookup across <code>5</code> non-overlapping client folds (<code>161,677</code> total evaluation rows across <code>43</code> of <code>44</code> clients; <code>client_4a18d1793d92fb84</code> in Fold 1 had zero valid <code>avg_pos_60d</code> rows and was dropped from evaluation only).</p>
+<p><strong>Fold breakdown:</strong></p>
+<table>
+<thead>
+<tr>
+<th style="text-align: right;">Fold</th>
+<th style="text-align: right;">Total test clients</th>
+<th style="text-align: right;">Eval test clients</th>
+<th style="text-align: right;">Test eval rows</th>
+<th style="text-align: right;"><code>k</code> (Top 10%)</th>
+<th style="text-align: right;">Base rate</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">1</td>
+<td style="text-align: right;">6</td>
+<td style="text-align: right;">5</td>
+<td style="text-align: right;">34,257</td>
+<td style="text-align: right;">3,425</td>
+<td style="text-align: right;">0.2656</td>
+</tr>
+<tr>
+<td style="text-align: right;">2</td>
+<td style="text-align: right;">7</td>
+<td style="text-align: right;">7</td>
+<td style="text-align: right;">33,256</td>
+<td style="text-align: right;">3,325</td>
+<td style="text-align: right;">0.4283</td>
+</tr>
+<tr>
+<td style="text-align: right;">3</td>
+<td style="text-align: right;">12</td>
+<td style="text-align: right;">12</td>
+<td style="text-align: right;">33,661</td>
+<td style="text-align: right;">3,366</td>
+<td style="text-align: right;">0.2641</td>
+</tr>
+<tr>
+<td style="text-align: right;">4</td>
+<td style="text-align: right;">10</td>
+<td style="text-align: right;">10</td>
+<td style="text-align: right;">25,062</td>
+<td style="text-align: right;">2,506</td>
+<td style="text-align: right;">0.2175</td>
+</tr>
+<tr>
+<td style="text-align: right;">5</td>
+<td style="text-align: right;">9</td>
+<td style="text-align: right;">9</td>
+<td style="text-align: right;">35,441</td>
+<td style="text-align: right;">3,544</td>
+<td style="text-align: right;">0.1555</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Per-fold metrics:</strong></p>
+<table>
+<thead>
+<tr>
+<th style="text-align: right;">Fold</th>
+<th>Method</th>
+<th style="text-align: right;">Base rate</th>
+<th style="text-align: right;">ROC-AUC</th>
+<th style="text-align: right;">PR-AUC</th>
+<th style="text-align: right;">Precision@Top10%</th>
+<th style="text-align: right;">Lift</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">1</td>
+<td>w04 Baseline</td>
+<td style="text-align: right;">0.2656</td>
+<td style="text-align: right;">0.6970</td>
+<td style="text-align: right;">0.3908</td>
+<td style="text-align: right;">0.4266</td>
+<td style="text-align: right;">1.6064x</td>
+</tr>
+<tr>
+<td style="text-align: right;">1</td>
+<td>K-Means tier</td>
+<td style="text-align: right;">0.2656</td>
+<td style="text-align: right;">0.6484</td>
+<td style="text-align: right;">0.3499</td>
+<td style="text-align: right;">0.4225</td>
+<td style="text-align: right;">1.5910x</td>
+</tr>
+<tr>
+<td style="text-align: right;">1</td>
+<td>K-Means train-risk lookup</td>
+<td style="text-align: right;">0.2656</td>
+<td style="text-align: right;">0.6174</td>
+<td style="text-align: right;">0.3403</td>
+<td style="text-align: right;">0.4225</td>
+<td style="text-align: right;">1.5910x</td>
+</tr>
+<tr>
+<td style="text-align: right;">2</td>
+<td>w04 Baseline</td>
+<td style="text-align: right;">0.4283</td>
+<td style="text-align: right;">0.5652</td>
+<td style="text-align: right;">0.4747</td>
+<td style="text-align: right;">0.5170</td>
+<td style="text-align: right;">1.2071x</td>
+</tr>
+<tr>
+<td style="text-align: right;">2</td>
+<td>K-Means tier</td>
+<td style="text-align: right;">0.4283</td>
+<td style="text-align: right;">0.5921</td>
+<td style="text-align: right;">0.4902</td>
+<td style="text-align: right;">0.5308</td>
+<td style="text-align: right;">1.2394x</td>
+</tr>
+<tr>
+<td style="text-align: right;">2</td>
+<td>K-Means train-risk lookup</td>
+<td style="text-align: right;">0.4283</td>
+<td style="text-align: right;">0.5797</td>
+<td style="text-align: right;">0.4854</td>
+<td style="text-align: right;">0.5308</td>
+<td style="text-align: right;">1.2394x</td>
+</tr>
+<tr>
+<td style="text-align: right;">3</td>
+<td>w04 Baseline</td>
+<td style="text-align: right;">0.2641</td>
+<td style="text-align: right;">0.6023</td>
+<td style="text-align: right;">0.3263</td>
+<td style="text-align: right;">0.3577</td>
+<td style="text-align: right;">1.3545x</td>
+</tr>
+<tr>
+<td style="text-align: right;">3</td>
+<td>K-Means tier</td>
+<td style="text-align: right;">0.2641</td>
+<td style="text-align: right;">0.5611</td>
+<td style="text-align: right;">0.2984</td>
+<td style="text-align: right;">0.4150</td>
+<td style="text-align: right;">1.5717x</td>
+</tr>
+<tr>
+<td style="text-align: right;">3</td>
+<td>K-Means train-risk lookup</td>
+<td style="text-align: right;">0.2641</td>
+<td style="text-align: right;">0.5564</td>
+<td style="text-align: right;">0.2937</td>
+<td style="text-align: right;">0.3449</td>
+<td style="text-align: right;">1.3061x</td>
+</tr>
+<tr>
+<td style="text-align: right;">4</td>
+<td>w04 Baseline</td>
+<td style="text-align: right;">0.2175</td>
+<td style="text-align: right;">0.5686</td>
+<td style="text-align: right;">0.2783</td>
+<td style="text-align: right;">0.4266</td>
+<td style="text-align: right;">1.9613x</td>
+</tr>
+<tr>
+<td style="text-align: right;">4</td>
+<td>K-Means tier</td>
+<td style="text-align: right;">0.2175</td>
+<td style="text-align: right;">0.5758</td>
+<td style="text-align: right;">0.2875</td>
+<td style="text-align: right;">0.4054</td>
+<td style="text-align: right;">1.8640x</td>
+</tr>
+<tr>
+<td style="text-align: right;">4</td>
+<td>K-Means train-risk lookup</td>
+<td style="text-align: right;">0.2175</td>
+<td style="text-align: right;">0.5758</td>
+<td style="text-align: right;">0.2875</td>
+<td style="text-align: right;">0.4054</td>
+<td style="text-align: right;">1.8640x</td>
+</tr>
+<tr>
+<td style="text-align: right;">5</td>
+<td>w04 Baseline</td>
+<td style="text-align: right;">0.1555</td>
+<td style="text-align: right;">0.5131</td>
+<td style="text-align: right;">0.1650</td>
+<td style="text-align: right;">0.2071</td>
+<td style="text-align: right;">1.3322x</td>
+</tr>
+<tr>
+<td style="text-align: right;">5</td>
+<td>K-Means tier</td>
+<td style="text-align: right;">0.1555</td>
+<td style="text-align: right;">0.5017</td>
+<td style="text-align: right;">0.1604</td>
+<td style="text-align: right;">0.1910</td>
+<td style="text-align: right;">1.2287x</td>
+</tr>
+<tr>
+<td style="text-align: right;">5</td>
+<td>K-Means train-risk lookup</td>
+<td style="text-align: right;">0.1555</td>
+<td style="text-align: right;">0.5017</td>
+<td style="text-align: right;">0.1604</td>
+<td style="text-align: right;">0.1910</td>
+<td style="text-align: right;">1.2287x</td>
+</tr>
+</tbody>
+</table>
+<p><strong>5-fold summary (mean ± sample std, <code>ddof=1</code>):</strong></p>
+<table>
+<thead>
+<tr>
+<th>Method</th>
+<th style="text-align: right;">Base rate</th>
+<th style="text-align: right;">ROC-AUC</th>
+<th style="text-align: right;">PR-AUC</th>
+<th style="text-align: right;">Precision@Top10%</th>
+<th style="text-align: right;">Lift</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>w04 Baseline</td>
+<td style="text-align: right;">0.2662 ± 0.1011</td>
+<td style="text-align: right;">0.5893 ± 0.0682</td>
+<td style="text-align: right;">0.3270 ± 0.1167</td>
+<td style="text-align: right;">0.3870 ± 0.1154</td>
+<td style="text-align: right;">1.4923x ± 0.2995</td>
+</tr>
+<tr>
+<td>K-Means tier</td>
+<td style="text-align: right;">0.2662 ± 0.1011</td>
+<td style="text-align: right;">0.5758 ± 0.0530</td>
+<td style="text-align: right;">0.3173 ± 0.1192</td>
+<td style="text-align: right;">0.3930 ± 0.1238</td>
+<td style="text-align: right;">1.4990x ± 0.2681</td>
+</tr>
+<tr>
+<td>K-Means train-risk lookup</td>
+<td style="text-align: right;">0.2662 ± 0.1011</td>
+<td style="text-align: right;">0.5662 ± 0.0423</td>
+<td style="text-align: right;">0.3135 ± 0.1170</td>
+<td style="text-align: right;">0.3789 ± 0.1246</td>
+<td style="text-align: right;">1.4459x ± 0.2762</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Why K-Means tier edged out train-risk lookup:</strong> On Folds 1, 2, 4, and 5, Top 10% precision and lift were identical between the two methods. Fold 3 drove virtually the entire gap: tier sorting scored <code>0.4150</code> (<code>1.5717x</code>) vs <code>0.3449</code> (<code>1.3061x</code>) for the risk lookup — a <code>+0.0701</code> precision (<code>+0.2656</code> lift) difference reflecting non-monotonic risk order across training clusters.</li>
+<li><strong>Scope note:</strong> All folds share the same single <code>61</code>-day window, so <code>GroupKFold</code> measures cross-client variance, not future-window drift.</li>
+</ul>
+<h3>Error analysis (measured checks from Section 5 of the notebook)</h3>
+<ul>
+<li><strong>Client concentration:</strong> In the global <code>w04</code> top 20, only <code>3</code> unique clients appeared, with the largest single client holding <code>16/20</code> slots (<code>80%</code>). Uncapped cluster ordering (<code>C4 -&gt; C0</code>) also surfaced only <code>3</code> unique clients in the top 20. Capping at <code>2</code> rows per client expanded top-20 coverage to <code>11</code> unique clients (<code>3.7x</code>), reaching down to <code>global_rank</code> <code>2,805</code> (with <code>client_08a6a72ff48e62c0</code> and <code>client_3197e6291363b4db</code> holding 1 row each inside the cutoff). Inside individual clusters, the largest single-client shares were:</li>
+<li><code>C0</code>: <code>client_23a62021009f63c4</code> (<code>5,591 / 38,314</code>, <code>14.6%</code>)</li>
+<li><code>C1</code>: <code>client_62f4a7e64f5e0096</code> (<code>7,405 / 32,609</code>, <code>22.7%</code>)</li>
+<li><code>C2</code>: <code>client_3ffa76342f366962</code> (<code>18,791 / 51,213</code>, <code>36.7%</code>)</li>
+<li><code>C3</code>: <code>client_73cda7b4e4f265ea</code> (<code>11,020 / 43,008</code>, <code>25.6%</code>)</li>
+<li><code>C4</code>: <code>client_73cda7b4e4f265ea</code> (<code>4,665 / 14,255</code>, <code>32.7%</code>)</li>
+<li><strong>Zero or missing demand:</strong> <code>90,478 / 179,399</code> rows (<code>50.4%</code>) have <code>uncontested_demand == 0</code>, with zero overlap across the three buckets: <code>26,524</code> missing <code>search_volume</code>/<code>competition</code>, <code>57,847</code> with <code>search_volume == 0</code>, and <code>6,107</code> with <code>search_volume &gt; 0</code> and <code>competition &gt;= 1.0</code>.</li>
+<li><strong>Duplicate target metadata:</strong> Excluding null and zero <code>search_volume</code> rows, <code>88,843 / 95,028</code> rows (<code>93.5%</code>) share an identical <code>(client_hash_id, search_volume, competition)</code> combination, including <code>6/20</code> rows (<code>30%</code>) in the <code>w04</code> global top 20. In the capped top-20 playbook, <code>client_62f4a7e64f5e0096</code> holds rows 19 and 20 (<code>content_8726da442f3dfd75</code> and <code>content_ae725e6f1852a254</code>, <code>global_rank</code> <code>2804</code> and <code>2805</code>), both aged <code>288</code> days with <code>uncontested_demand = 26,149.0</code> and sorted deterministically by <code>content_hash_id</code>.</li>
+<li><strong>Already-winning pages flagged for refresh:</strong> <code>1,413</code> of <code>14,103</code> <code>w04</code> <code>REFRESH_CONTENT</code> rows (<code>10.0%</code>) already rank at position <code>&lt;= 10</code> with <code>10+</code> clicks over the window.</li>
+<li><strong>Per-client base-rate spread:</strong> Across the <code>43 / 44</code> evaluated clients, <code>needs_refresh</code> ranges from <code>0.0%</code> to <code>100.0%</code> (median <code>16.5%</code>).</li>
+<li><strong>Out-of-fold playbook risk:</strong> <code>capstone_action_playbook.csv</code> exports <code>cluster_oof_risk</code> from the 5-fold <code>GroupKFold</code>, so no client contributes to its own cluster risk average (<code>0.3686</code> to <code>0.4476</code> for the <code>C4</code> rows in the capped top 20).</li>
+</ul>
+<h2>6. Interpretation</h2>
+<p>Here are the full-dataset cluster profiles (<code>table_clusters.csv</code>) alongside single-split train and unseen test-client <code>needs_refresh</code> rates (<code>chart2_cluster_profiles.png</code>). All cluster IDs come from the training-client model, and outcome columns remain read-only:</p>
+<table>
+<thead>
+<tr>
+<th>Cluster</th>
+<th style="text-align: right;">Full rows (% share)</th>
+<th style="text-align: right;">Median age (days)</th>
+<th style="text-align: right;">Median demand</th>
+<th style="text-align: right;">Mean w04 score</th>
+<th style="text-align: right;">Train <code>needs_refresh</code> %</th>
+<th style="text-align: right;">Unseen test <code>needs_refresh</code> %</th>
+<th style="text-align: right;">Median <code>imp_60d</code></th>
+<th style="text-align: right;">Median <code>avg_pos_60d</code></th>
+<th>Plain-word profile</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>C0</td>
+<td style="text-align: right;">38,314 (21.4%)</td>
+<td style="text-align: right;">71</td>
+<td style="text-align: right;">0.0</td>
+<td style="text-align: right;">4.1</td>
+<td style="text-align: right;">16.6%</td>
+<td style="text-align: right;">27.6% (n=5,875)</td>
+<td style="text-align: right;">179</td>
+<td style="text-align: right;">11.8</td>
+<td>Newest pages, zero/missing demand (39.6% with clicks)</td>
+</tr>
+<tr>
+<td>C1</td>
+<td style="text-align: right;">32,609 (18.2%)</td>
+<td style="text-align: right;">85</td>
+<td style="text-align: right;">15.0</td>
+<td style="text-align: right;">16.5</td>
+<td style="text-align: right;">23.7%</td>
+<td style="text-align: right;">22.7% (n=6,820)</td>
+<td style="text-align: right;">294</td>
+<td style="text-align: right;">11.8</td>
+<td>Newest pages, low demand (highest click share: 42.1%)</td>
+</tr>
+<tr>
+<td>C2</td>
+<td style="text-align: right;">51,213 (28.5%)</td>
+<td style="text-align: right;">221</td>
+<td style="text-align: right;">0.0</td>
+<td style="text-align: right;">32.4</td>
+<td style="text-align: right;">22.4%</td>
+<td style="text-align: right;">14.7% (n=571)</td>
+<td style="text-align: right;">15</td>
+<td style="text-align: right;">11.0</td>
+<td>Mid-age, zero/missing demand, very thin impressions (27.5% with clicks)</td>
+</tr>
+<tr>
+<td>C3</td>
+<td style="text-align: right;">43,008 (24.0%)</td>
+<td style="text-align: right;">279</td>
+<td style="text-align: right;">10.0</td>
+<td style="text-align: right;">40.5</td>
+<td style="text-align: right;">36.3%</td>
+<td style="text-align: right;">15.7% (n=874)</td>
+<td style="text-align: right;">269</td>
+<td style="text-align: right;">16.3</td>
+<td>Older pages, low demand (40.0% with clicks)</td>
+</tr>
+<tr>
+<td>C4</td>
+<td style="text-align: right;">14,255 (7.9%)</td>
+<td style="text-align: right;">348</td>
+<td style="text-align: right;">176.8</td>
+<td style="text-align: right;">77.2</td>
+<td style="text-align: right;">40.7%</td>
+<td style="text-align: right;">29.6% (n=98)</td>
+<td style="text-align: right;">438</td>
+<td style="text-align: right;">20.1</td>
+<td>Oldest pages, highest demand, deepest median rank (39.5% with clicks)</td>
+</tr>
+</tbody>
+</table>
+<p>And the full-dataset exploratory demand buckets (<code>table_demand_buckets.csv</code>):</p>
+<table>
+<thead>
+<tr>
+<th><code>hg_bucket</code></th>
+<th style="text-align: right;">Rows (% share)</th>
+<th style="text-align: right;">Median search volume</th>
+<th style="text-align: right;">Median <code>imp_60d</code></th>
+<th style="text-align: right;">Median <code>clicks_60d</code></th>
+<th style="text-align: right;">Median <code>avg_pos_60d</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0 (None / Missing)</td>
+<td style="text-align: right;">90,478 (50.4%)</td>
+<td style="text-align: right;">0.0</td>
+<td style="text-align: right;">66.0</td>
+<td style="text-align: right;">0.0</td>
+<td style="text-align: right;">11.5</td>
+</tr>
+<tr>
+<td>&gt;0-50 (Low)</td>
+<td style="text-align: right;">69,735 (38.9%)</td>
+<td style="text-align: right;">10.0</td>
+<td style="text-align: right;">299.0</td>
+<td style="text-align: right;">0.0</td>
+<td style="text-align: right;">13.9</td>
+</tr>
+<tr>
+<td>&gt;50-100 (Medium)</td>
+<td style="text-align: right;">5,987 (3.3%)</td>
+<td style="text-align: right;">90.0</td>
+<td style="text-align: right;">370.0</td>
+<td style="text-align: right;">0.0</td>
+<td style="text-align: right;">15.8</td>
+</tr>
+<tr>
+<td>&gt;100-200 (High)</td>
+<td style="text-align: right;">4,807 (2.7%)</td>
+<td style="text-align: right;">170.0</td>
+<td style="text-align: right;">345.0</td>
+<td style="text-align: right;">0.0</td>
+<td style="text-align: right;">16.6</td>
+</tr>
+<tr>
+<td>&gt;200 (Hidden Gems)</td>
+<td style="text-align: right;">8,392 (4.7%)</td>
+<td style="text-align: right;">590.0</td>
+<td style="text-align: right;">384.0</td>
+<td style="text-align: right;">0.0</td>
+<td style="text-align: right;">20.0</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>What I saw in the clusters:</strong> K-Means split the <code>179,399</code> pages into five readable age-and-demand tiers (<code>chart1_clusters_on_scale.png</code>). <code>C2</code> is the largest segment (<code>28.5%</code>) and <code>C4</code> is the smallest (<code>7.9%</code>). Overall, <code>C4</code> had the highest median impressions (<code>438</code>) and deepest median rank (<code>20.1</code>), while <code>C2</code> had the thinnest median impressions (<code>15</code>) and lowest share of pages with clicks (<code>27.5%</code>), yet the best median rank (<code>11.0</code>).</li>
+<li><strong>Surprises and negative results:</strong></li>
+<li><strong>Single-split null vs. 5-fold modest positive:</strong> On the skewed single split, no method beat random (<code>24.01%</code>) at <code>Precision@Top10%</code> (<code>w04</code> <code>21.86%</code>, train-risk lookup <code>20.73%</code>, K-Means tier <code>16.65%</code>). Across 5-fold <code>GroupKFold</code>, lift turned positive (<code>1.45x</code> to <code>1.50x</code>), though wide fold-to-fold variance (<code>std</code> <code>0.27x</code>–<code>0.30x</code>, base rates <code>15.6%</code> to <code>42.8%</code>) means the signal is modest and not reliable for every individual client group.</li>
+<li><strong>U-shaped risk on unseen clients:</strong> In <code>test_eval</code>, <code>needs_refresh</code> did not rise smoothly from <code>C0</code> to <code>C4</code>. Both ends exceeded the <code>24.0%</code> base rate (<code>C0</code> at <code>27.6%</code>, <code>C4</code> at <code>29.6%</code> on only <code>98</code> rows), while <code>C2</code> (<code>14.7%</code>) and <code>C3</code> (<code>15.7%</code>) sat well below it. Sorting <code>C4 -&gt; C3 -&gt; C2</code> filled the top 10% (<code>1,423</code> rows) with all <code>98</code> rows of <code>C4</code>, all <code>874</code> rows of <code>C3</code>, and <code>451</code> of <code>571</code> rows from <code>C2</code>, pulling <code>Precision@Top10%</code> down to <code>16.65%</code>. Even in the training profile, risk was slightly non-monotonic (<code>C2</code> <code>22.4%</code> vs <code>C1</code> <code>23.7%</code>).</li>
+<li><strong>Demand plateau:</strong> Just over half of all rows (<code>90,478 / 179,399</code>, <code>50.4%</code>) sit in <code>0 (None / Missing)</code> uncontested demand (<code>26,524</code> missing, <code>57,847</code> zero search volume, <code>6,107</code> <code>competition &gt;= 1.0</code>). Median impressions jump <code>4.5x</code> from <code>66</code> (<code>0</code> demand) to <code>299</code> (<code>&gt;0-50</code>), then flatten across <code>370</code>, <code>345</code>, and <code>384</code>. Median clicks are <code>0.0</code> in every bucket, while impression-weighted median position deepens from <code>11.5</code> to <code>20.0</code>.</li>
+<li><strong>High-demand pages stuck deep:</strong> In the <code>w04</code> top-10 check noted from <code>w04_baseline_score.ipynb</code>, low keyword <code>competition</code> (<code>0.05-0.16</code>) paired with high <code>search_volume</code> (<code>90,500-246,000</code>) still ranked between positions <code>30.4</code> and <code>61.9</code>.</li>
+</ul>
+<h2>7. Recommendation</h2>
+<p>Ranked actions for a FlyRank editor using <code>work/outputs/capstone_action_playbook.csv</code>:</p>
+<ol>
+<li><strong>Cap rows per client in any shared shortlist (highest priority):</strong> Limit a global top-20 queue to <code>2</code> pages per client (<code>client_rank &lt;= 2</code>). In this dataset, capping expanded top-20 coverage from <code>3</code> clients to <code>11</code> (<code>3.7x</code>), reaching down to <code>global_rank</code> <code>2,805</code>. Use <code>client_rank</code> directly when working inside one client's library.</li>
+<li><strong>Keep humans in the loop for light manual triage:</strong> <code>w04</code> led overall ranking across 5 folds (<code>0.5893</code> ROC-AUC, <code>0.3270</code> PR-AUC), while K-Means tiering matched it at Top 10% (<code>1.4990x</code> vs <code>1.4923x</code> lift) — yet both dropped below random on the skewed single split (<code>0.69x</code> and <code>0.91x</code>). Use <code>w04</code> scores, <code>reason_code</code> labels, and out-of-fold <code>cluster_oof_risk</code> to guide manual review, not automated edits.</li>
+<li><strong>Check last-updated dates and duplicate target metadata first:</strong> <code>content_age_days</code> only tracks creation date, so verify CMS edit history before rewriting. When pages under one client share identical <code>(search_volume, competition)</code> values (like <code>content_8726da442f3dfd75</code> and <code>content_ae725e6f1852a254</code>), check for keyword overlap before editing both.</li>
+<li><strong>Separate broad head terms from reachable refresh targets:</strong> Pages stuck past position <code>30</code> on high-volume terms (<code>90,500+</code>) likely need deeper topical coverage or authority, not a simple text update.</li>
+<li><strong>Validate forward in time before automating:</strong> Add a last-modified CMS timestamp and retest the 5-fold <code>GroupKFold</code> findings on a later <code>60</code>-day window before relying on any automated prioritization.</li>
+</ol>
+<p><strong>Confidence and limits:</strong> Findings are measured on one <code>61</code>-day window with 5-fold <code>GroupKFold</code> cross-client variance measured, so confidence is directional and decision-support only. I cannot claim causal proof that refreshing a flagged page will raise clicks or rankings. Zero-impression and unindexed pages (<code>imp_60d == 0</code>) are outside the scope of this analysis.</p>
+<h2>8. Reproducibility</h2>
+<ul>
+<li><strong>Notebooks (in order):</strong></li>
+<li><code>work/notebooks/w03_feature_leakage_check.ipynb</code></li>
+<li><code>work/notebooks/w04_baseline_score.ipynb</code></li>
+<li><code>work/notebooks/capstone.ipynb</code> (exports <code>work/outputs/capstone_action_playbook.csv</code> and <code>work/outputs/artifacts/</code>)</li>
+<li><strong>Random seed:</strong> <code>SEED = 42</code> for <code>GroupShuffleSplit</code>, <code>KMeans</code>, silhouette sampling, and plot sampling (<code>GroupKFold</code> is deterministic given row order and groups).</li>
+<li><strong>Commands to re-run from a fresh clone:</strong></li>
+</ul>
+<p>```bash
+git clone <a href="https://github.com/MikeH12396/FlyRank_.git">https://github.com/MikeH12396/FlyRank_.git</a>
+cd FlyRank_
+pip install numpy pandas matplotlib scikit-learn duckdb huggingface_hub jupyter</p>
+<h1>Set HF_TOKEN (env var or Colab Secret) for hf://datasets/FlyRank/internship-warehouse</h1>
+<h1>Or place sample_date_range.csv in the notebook working directory and skip the SQL extraction cells</h1>
+<p>jupyter nbconvert --to notebook --execute --inplace work/notebooks/capstone.ipynb</p>
+</body>
+</html>
